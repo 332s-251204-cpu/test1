@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>실시간 자막 (강조 감지)</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    #captionBox {
+      min-height: 150px;
+      font-size: 1.25rem;
+      line-height: 1.5;
+      padding: 1rem;
+    }
+    #transcriptList {
+      max-height: 250px;
+      overflow-y: auto;
+    }
+    .line {
+      padding: 0.5rem;
+      border-bottom: 1px dashed #dee2e6;
+    }
+    .time {
+      font-size: 0.85rem;
+      color: #6c757d;
+      margin-right: 0.5rem;
+    }
+    .highlight {
+      color: red;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+<div class="container my-4">
+  <h1 class="text-center mb-3">실시간 음성인식</h1>
+  <p class="text-center text-muted">말할 때 '강조', '중요', '잘 들어' 등의 단어 또는 큰 목소리를 인식해 강조 표시합니다.</p>
+
+  <div class="card mb-3 shadow-sm">
+    <div class="card-body d-flex flex-wrap gap-2 align-items-center">
+      <button id="startBtn" class="btn btn-success">시작</button>
+      <button id="stopBtn" class="btn btn-danger" disabled>중지</button>
+      <button id="clearBtn" class="btn btn-secondary">초기화</button>
+
+      <label for="lang" class="ms-3 mb-0">언어:</label>
+      <select id="lang" class="form-select form-select-sm w-auto">
+        <option value="ko-KR" selected>한국어 (ko-KR)</option>
+      </select>
+
+      <span class="ms-auto fw-bold" id="status">대기중</span>
+    </div>
+  </div>
+
+  <div class="card mb-3 shadow-sm">
+    <div class="card-header">실시간 자막</div>
+    <div id="captionBox" class="card-body bg-light" aria-live="polite">여기에 실시간 자막이 표시됩니다.</div>
+  </div>
+
+  <div class="card mb-3 shadow-sm">
+    <div class="card-body">
+      <button id="saveTxtBtn" class="btn btn-primary" disabled>텍스트(.txt) 저장</button>
+    </div>
+  </div>
+
+  <div class="card shadow-sm">
+    <div class="card-header">자막 기록</div>
+    <div id="transcriptList" class="card-body bg-white"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const langSelect = document.getElementById('lang');
+  const statusSpan = document.getElementById('status');
+  const captionBox = document.getElementById('captionBox');
+  const transcriptList = document.getElementById('transcriptList');
+  const saveTxtBtn = document.getElementById('saveTxtBtn');
+
+  if (!SpeechRecognition) {
+    
+    startBtn.disabled = true;
+    return;
+  }
+
+  let recognition = null;
+  let audioCtx = null;
+  let analyser = null;
+  let micStream = null;
+  let volumeLevel = 0;
+  let segments = [];
+  let sessionStart = null;
+  let lastResult = null;
+  let volumeThreshold = 25; 
+
+  const highlightWords = ["강조", "중요", "잘 들어"]; // 강조 단어 목록
+
+  function fmtTime(ms) {
+    const z = (n, l=2) => String(n).padStart(l,'0');
+    let s = Math.floor(ms / 1000);
+    const msPart = ms % 1000;
+    const hours = Math.floor(s / 3600); s %= 3600;
+    const minutes = Math.floor(s / 60); const seconds = s % 60;
+    return `${z(hours)}:${z(minutes)}:${z(seconds)},${String(msPart).padStart(3,'0')}`;
+  }
+
+  function monitorVolume() {
+    if (!analyser) return;
+    const data = new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += Math.abs(data[i] - 128);
+    volumeLevel = sum / data.length;
+    requestAnimationFrame(monitorVolume);
+  }
+
+  function appendSegment(start, end, text, highlight=false) {
+    segments.push({start, end, text, highlight});
+    const el = document.createElement('div');
+    el.className = 'line';
+    el.innerHTML = `<span class="time">[${fmtTime(start)} → ${fmtTime(end)}]</span>` +
+                   `<span class="${highlight ? 'highlight' : ''}">${text}</span>`;
+    transcriptList.appendChild(el);
+    transcriptList.scrollTop = transcriptList.scrollHeight;
+  }
+
+  async function startRecognition() {
+    recognition = new SpeechRecognition();
+    recognition.lang = langSelect.value;
+    recognition.interimResults = true;
+    recognition.continuous = true;
+
+    // 오디오 입력 스트림 설정 (음량 감지용)
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new AudioContext();
+    const source = audioCtx.createMediaStreamSource(micStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    monitorVolume();
+
+    sessionStart = Date.now();
+    lastResult = sessionStart;
+    segments = [];
+
+    recognition.onstart = () => {
+      statusSpan.textContent = '녹음 중...';
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      saveTxtBtn.disabled = true;
+      captionBox.textContent = '';
+    };
+
+    recognition.onresult = (event) => {
+      let interim = '';
+      let final = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (res.isFinal) final += res[0].transcript;
+        else interim += res[0].transcript;
+      }
+
+      captionBox.innerHTML = `<div class="text-muted opacity-75">${interim}</div><div>${final}</div>`;
+
+      if (final.trim()) {
+        const now = Date.now();
+        const text = final.trim();
+
+        const isHighlighted = highlightWords.some(w => text.includes(w)) || volumeLevel > volumeThreshold;
+
+        appendSegment(lastResult - sessionStart, now - sessionStart, text, isHighlighted);
+        lastResult = now;
+      }
+    };
+
+    recognition.onerror = (e) => {
+      console.error('error', e);
+      statusSpan.textContent = '오류: ' + e.error;
+    };
+
+    recognition.onend = () => {
+      statusSpan.textContent = '중지됨';
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      saveTxtBtn.disabled = segments.length === 0;
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      if (audioCtx) audioCtx.close();
+    };
+
+    recognition.start();
+  }
+
+  function stopRecognition() {
+    if (recognition) recognition.stop();
+  }
+
+  function clearAll() {
+    captionBox.textContent = '여기에 실시간 자막이 표시됩니다.';
+    transcriptList.innerHTML = '';
+    segments = [];
+    saveTxtBtn.disabled = true;
+    statusSpan.textContent = '대기중';
+  }
+
+  function download(filename, text) {
+    const blob = new Blob([text], {type:'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function makeTxt() {
+    return segments.map(s => 
+      `[${fmtTime(s.start)} - ${fmtTime(s.end)}]\n${s.highlight ? '[강조]' : ''}${s.text}\n`
+    ).join('\n');
+  }
+
+  startBtn.addEventListener('click', startRecognition);
+  stopBtn.addEventListener('click', stopRecognition);
+  clearBtn.addEventListener('click', () => { stopRecognition(); clearAll(); });
+  saveTxtBtn.addEventListener('click', () => download('transcript.txt', makeTxt()));
+})();
+</script>
+</body>
+</html>
